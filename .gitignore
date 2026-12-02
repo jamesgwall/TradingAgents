@@ -221,3 +221,8 @@ __marimo__/
 # Enterprise env file (secrets) and generated run reports
 .env.enterprise
 reports/
+
+# TypeScript dependencies and generated output
+node_modules/
+coverage/
+dist-bin/
