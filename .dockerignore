@@ -13,3 +13,6 @@ results
 eval_results
 Dockerfile
 docker-compose.yml
+node_modules
+dist-bin
+coverage
