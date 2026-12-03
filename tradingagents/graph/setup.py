@@ -109,6 +109,7 @@ class GraphSetup:
         max_tool_rounds: int,
         analyst_concurrency_limit: int = 1,
         reasoning_thinking_llm: Any = None,
+        transcript_store_factory=None,
     ):
         """Initialize with required components."""
         self.quick_thinking_llm = quick_thinking_llm
@@ -119,6 +120,7 @@ class GraphSetup:
         self.conditional_logic = conditional_logic
         self.max_tool_rounds = max_tool_rounds
         self.analyst_concurrency_limit = analyst_concurrency_limit
+        self.transcript_store_factory = transcript_store_factory
 
     def setup_graph(
         self, selected_analysts=("market", "social", "news", "fundamentals"), memory_node=None
@@ -143,7 +145,9 @@ class GraphSetup:
             "social": lambda: create_sentiment_analyst(self.quick_thinking_llm),
             "news": lambda: create_news_analyst(self.quick_thinking_llm),
             "fundamentals": lambda: create_fundamentals_analyst(self.quick_thinking_llm),
-            "transcript": lambda: create_transcript_analyst(self.quick_thinking_llm),
+            "transcript": lambda: create_transcript_analyst(
+                self.quick_thinking_llm, self.transcript_store_factory
+            ),
             "congress": lambda: create_congressional_trades_analyst(self.quick_thinking_llm),
         }
 

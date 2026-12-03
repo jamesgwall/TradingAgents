@@ -177,3 +177,17 @@ class TestTranscriptAnalystImportError:
             result = node(_state())
         assert "transcript_report" in result
         assert "messages" in result
+
+
+def test_analyst_uses_configured_transcript_store():
+    chunks = _chunks()
+    default_factory = MagicMock()
+    custom_factory = MagicMock()
+    store = _wired_store(custom_factory, chunks, [])
+    with patch(_STORE_PATH, default_factory):
+        report = create_transcript_analyst(_llm(), custom_factory)(_state())
+    assert report["transcript_report"] != TRANSCRIPT_STUB_MARKER
+    default_factory.assert_not_called()
+    store.ticker_query.assert_called_once()
+    store.macro_query.assert_called_once()
+    store.close.assert_called_once()
