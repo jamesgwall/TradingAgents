@@ -171,6 +171,7 @@ class TestParseAndNormalize:
         assert "[TRUNCATED: PDF text exceeded maximum structure length]" in captured["prompt"]
 
     def test_ollama_structurer_timeout_config(self, monkeypatch):
+        monkeypatch.delenv("CONGRESS_STRUCTURER_TIMEOUT", raising=False)
         s1 = house.OllamaStructurer()
         assert s1._timeout == 45
 
@@ -409,13 +410,146 @@ class TestIngest:
 class TestStructurerConfig:
     def test_model_defaults_then_env_then_arg(self, monkeypatch):
         monkeypatch.delenv("CONGRESS_STRUCTURER_MODEL", raising=False)
-        assert house.OllamaStructurer().model == house.DEFAULT_STRUCTURER_MODEL
+        assert house.OllamaStructurer().model == house.DEFAULT_OLLAMA_STRUCTURER_MODEL
 
         monkeypatch.setenv("CONGRESS_STRUCTURER_MODEL", "qwen3:8b")
         assert house.OllamaStructurer().model == "qwen3:8b"
 
         # Explicit constructor arg wins over the env var.
         assert house.OllamaStructurer(model="gemma3:12b").model == "gemma3:12b"
+
+
+@pytest.mark.unit
+class TestStructurerProvider:
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        for name in (
+            "CONGRESS_STRUCTURER_PROVIDER",
+            "CONGRESS_STRUCTURER_MODEL",
+            "CONGRESS_STRUCTURER_TIMEOUT",
+            "CONGRESS_STRUCTURER_REASONING_EFFORT",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+    def test_chatgpt_is_the_default_provider(self):
+        s = house.make_structurer()
+        assert isinstance(s, house.ChatGPTStructurer)
+        assert s.model == "gpt-6-luna"
+        assert s._timeout == 120
+        assert s.reasoning_effort == "low"
+
+    def test_provider_env_selects_ollama(self, monkeypatch):
+        monkeypatch.setenv("CONGRESS_STRUCTURER_PROVIDER", " Ollama ")
+        assert isinstance(house.make_structurer(), house.OllamaStructurer)
+
+    def test_explicit_provider_wins_over_env(self, monkeypatch):
+        monkeypatch.setenv("CONGRESS_STRUCTURER_PROVIDER", "ollama")
+        assert isinstance(house.make_structurer("chatgpt"), house.ChatGPTStructurer)
+
+    def test_model_and_timeout_apply_to_the_selected_provider(self, monkeypatch):
+        monkeypatch.setenv("CONGRESS_STRUCTURER_MODEL", "gpt-5.6-terra")
+        monkeypatch.setenv("CONGRESS_STRUCTURER_TIMEOUT", "90")
+        s = house.make_structurer()
+        assert (s.model, s._timeout) == ("gpt-5.6-terra", 90)
+        s = house.make_structurer(model="gpt-6-sol", timeout=30)
+        assert (s.model, s._timeout) == ("gpt-6-sol", 30)
+
+    def test_unknown_provider_raises(self):
+        with pytest.raises(HouseEFDError, match="Unknown House PTR structurer provider"):
+            house.make_structurer("gemma")
+
+    def test_constructing_needs_no_sign_in(self, monkeypatch):
+        import tradingagents.llm_clients as clients
+
+        def boom(*_a, **_k):
+            raise AssertionError("client must be built lazily, on first call")
+
+        monkeypatch.setattr(clients, "create_llm_client", boom)
+        house.ChatGPTStructurer()
+
+    def test_builds_a_chatgpt_client_with_its_settings(self, monkeypatch):
+        import tradingagents.llm_clients as clients
+
+        seen = {}
+
+        class FakeClient:
+            def get_llm(self):
+                return _FakeLLM('{"transactions": []}')
+
+        def fake_create(provider, model, **kwargs):
+            seen.update(provider=provider, model=model, **kwargs)
+            return FakeClient()
+
+        monkeypatch.setattr(clients, "create_llm_client", fake_create)
+        assert house.ChatGPTStructurer()("prompt") == []
+        assert seen["provider"] == "chatgpt"
+        assert seen["model"] == "gpt-6-luna"
+        assert seen["timeout"] == 120
+        assert seen["reasoning_effort"] == "low"
+
+
+class _FakeLLM:
+    def __init__(self, content):
+        self.content = content
+        self.prompts = []
+
+    def invoke(self, prompt):
+        self.prompts.append(prompt)
+        if isinstance(self.content, Exception):
+            raise self.content
+        return type("Msg", (), {"content": self.content})()
+
+
+_ROW = {"owner": "SP", "ticker": "AAPL", "asset_name": "Apple Inc. (AAPL)",
+        "type": "Purchase", "date": "11/03/2026", "amount": "$1,001 - $15,000"}
+
+
+@pytest.mark.unit
+class TestChatGPTStructurer:
+    def test_parses_a_json_envelope(self):
+        import json
+
+        llm = _FakeLLM(json.dumps({"transactions": [_ROW]}))
+        assert house.ChatGPTStructurer(llm=llm)("the prompt") == [_ROW]
+        assert llm.prompts == ["the prompt"]
+
+    def test_parses_a_fenced_reply(self):
+        import json
+
+        llm = _FakeLLM("```json\n" + json.dumps({"transactions": [_ROW]}) + "\n```")
+        assert house.ChatGPTStructurer(llm=llm)("p") == [_ROW]
+
+    def test_parses_json_wrapped_in_prose(self):
+        import json
+
+        llm = _FakeLLM("Here you go:\n" + json.dumps({"transactions": [_ROW]}) + "\nDone.")
+        assert house.ChatGPTStructurer(llm=llm)("p") == [_ROW]
+
+    def test_parses_responses_api_content_blocks(self):
+        import json
+
+        body = json.dumps({"transactions": [_ROW]})
+        llm = _FakeLLM([{"type": "text", "text": body[:10]}, {"type": "text", "text": body[10:]}])
+        assert house.ChatGPTStructurer(llm=llm)("p") == [_ROW]
+
+    def test_non_json_reply_raises_house_error(self):
+        with pytest.raises(HouseEFDError, match="non-JSON"):
+            house.ChatGPTStructurer(llm=_FakeLLM("I cannot read this filing."))("p")
+
+    def test_call_failure_raises_house_error(self):
+        llm = _FakeLLM(TimeoutError("timed out"))
+        with pytest.raises(HouseEFDError, match="ChatGPT structurer call failed: timed out"):
+            house.ChatGPTStructurer(llm=llm)("p")
+
+    def test_missing_sign_in_is_a_per_filing_error(self, monkeypatch):
+        import tradingagents.llm_clients as clients
+
+        def not_signed_in(*_a, **_k):
+            raise RuntimeError("Not signed in to ChatGPT; run `tradingagents login chatgpt`.")
+
+        monkeypatch.setattr(clients, "create_llm_client", not_signed_in)
+        with pytest.raises(HouseEFDError, match="login chatgpt"):
+            house.ChatGPTStructurer()("p")
 
 
 # ─── Live smoke (auto-skips offline) ──────────────────────────────────────────

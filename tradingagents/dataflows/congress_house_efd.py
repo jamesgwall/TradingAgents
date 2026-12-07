@@ -16,8 +16,11 @@ Flow:
 3. For each e-filed filing, fetch its PTR PDF from the Clerk's public
    ``ptr-pdfs`` path by document id.
 4. Extract the PDF text deterministically with PyMuPDF, then structure the
-   transactions via an **injected local-LLM structurer** (Ollama gemma
-   ``e4b-it-qat`` by default, configurable via ``CONGRESS_STRUCTURER_MODEL``).
+   transactions via an **injected LLM structurer**. The default is the ChatGPT
+   plan (``gpt-6-luna``, signed in with ``tradingagents login chatgpt``); PTRs
+   are public disclosures, so nothing private leaves the machine. Set
+   ``CONGRESS_STRUCTURER_PROVIDER=ollama`` for a local Ollama model instead.
+   ``CONGRESS_STRUCTURER_MODEL`` / ``CONGRESS_STRUCTURER_TIMEOUT`` tune either.
    The ticker often appears in parentheses inside the asset name — surrounding
    parentheses are stripped during normalization.
 5. **Paper filings** (and any e-filed PDF that extracts near-zero text — i.e. a
@@ -32,8 +35,8 @@ Run on demand (before the nightly pre-step is wired):
     python -m tradingagents.dataflows.congress_house_efd --days 30 --dry-run
 
 Standard library + ``requests`` + ``PyMuPDF`` (``fitz``), all TradingAgents deps.
-The structurer talks to a local Ollama over the same HTTP convention the
-transcript pipeline uses (``OLLAMA_BASE_URL``).
+The ChatGPT structurer goes through ``tradingagents.llm_clients``; the opt-in
+Ollama structurer talks to ``OLLAMA_BASE_URL`` over plain HTTP.
 """
 
 from __future__ import annotations
@@ -80,11 +83,20 @@ SCANNED_TEXT_THRESHOLD = 40
 
 _UA = "tradingagents/0.2 (+https://github.com/TauricResearch/TradingAgents)"
 
-# Local-LLM structurer model. Gemma ``e4b-it-qat`` structured a real complex
-# e-filed PTR at 18/18 transactions correct in prototyping, beating larger
-# variants. Override without code edits via CONGRESS_STRUCTURER_MODEL.
-DEFAULT_STRUCTURER_MODEL = "gemma4:e4b-it-qat"
-DEFAULT_STRUCTURER_TIMEOUT = 45  # seconds
+# Structurer provider: "chatgpt" (default) or "ollama". Override without code
+# edits via CONGRESS_STRUCTURER_PROVIDER; CONGRESS_STRUCTURER_MODEL and
+# CONGRESS_STRUCTURER_TIMEOUT then tune whichever provider is selected.
+DEFAULT_STRUCTURER_PROVIDER = "chatgpt"
+# ChatGPT plan: the same quick-tier model the nightly analysts use. Extraction
+# needs little reasoning, so effort defaults low to keep each filing quick.
+DEFAULT_CHATGPT_STRUCTURER_MODEL = "gpt-6-luna"
+DEFAULT_CHATGPT_STRUCTURER_TIMEOUT = 120  # seconds
+DEFAULT_CHATGPT_STRUCTURER_REASONING_EFFORT = "low"
+# Local Ollama (opt-in). Gemma ``e4b-it-qat`` structured a real complex e-filed
+# PTR at 18/18 transactions correct in prototyping, but routinely timed out on
+# long filings on a laptop.
+DEFAULT_OLLAMA_STRUCTURER_MODEL = "gemma4:e4b-it-qat"
+DEFAULT_OLLAMA_STRUCTURER_TIMEOUT = 45  # seconds
 MAX_PDF_TEXT_LENGTH = 20000  # max characters before prompt truncation
 
 # Ticker-column sentinels meaning "no exchange symbol" (non-equity assets).
@@ -248,8 +260,101 @@ def _coerce_structurer_output(raw) -> list[dict]:
     return [r for r in raw if isinstance(r, dict)]
 
 
+def _structurer_timeout(explicit: int | None, default: int) -> int:
+    if explicit is not None:
+        return explicit
+    return int(os.environ.get("CONGRESS_STRUCTURER_TIMEOUT", str(default)))
+
+
+def _message_text(message) -> str:
+    """The text of a LangChain message whose content is a string or content blocks."""
+    content = getattr(message, "content", message)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block if isinstance(block, str) else str(block.get("text", ""))
+            for block in content
+            if isinstance(block, (str, dict))
+        )
+    return str(content or "")
+
+
+_FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
+
+
+def _parse_json_text(text: str):
+    """Parse a model's JSON reply, tolerating a code fence or stray prose around it."""
+    body = (text or "").strip()
+    fenced = _FENCE.match(body)
+    if fenced:
+        body = fenced.group(1)
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        pass
+    starts = [i for i in (body.find("{"), body.find("[")) if i >= 0]
+    if starts:
+        start = min(starts)
+        end = body.rfind("}" if body[start] == "{" else "]")
+        if end > start:
+            return json.loads(body[start : end + 1])
+    raise ValueError(f"no JSON object in reply: {body[:80]!r}")
+
+
+class ChatGPTStructurer:
+    """Default structurer: the person's ChatGPT plan emitting JSON transactions.
+
+    Callable as ``structurer(prompt) -> list[dict]``. Model, timeout and
+    reasoning effort are configurable (constructor args > env vars > defaults).
+    The client is built on first use, so constructing one needs no sign-in; a
+    missing sign-in surfaces as a per-filing ``HouseEFDError``.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        timeout: int | None = None,
+        reasoning_effort: str | None = None,
+        llm=None,
+    ):
+        self.model = model or os.environ.get(
+            "CONGRESS_STRUCTURER_MODEL", DEFAULT_CHATGPT_STRUCTURER_MODEL
+        )
+        self._timeout = _structurer_timeout(timeout, DEFAULT_CHATGPT_STRUCTURER_TIMEOUT)
+        self.reasoning_effort = reasoning_effort or os.environ.get(
+            "CONGRESS_STRUCTURER_REASONING_EFFORT", DEFAULT_CHATGPT_STRUCTURER_REASONING_EFFORT
+        )
+        self._llm = llm
+
+    def _get_llm(self):
+        if self._llm is None:
+            from tradingagents.llm_clients import create_llm_client
+
+            self._llm = create_llm_client(
+                "chatgpt",
+                self.model,
+                timeout=self._timeout,
+                max_retries=2,
+                reasoning_effort=self.reasoning_effort,
+            ).get_llm()
+        return self._llm
+
+    def __call__(self, prompt: str) -> list[dict]:
+        try:
+            reply = self._get_llm().invoke(prompt)
+        except Exception as err:
+            raise HouseEFDError(f"ChatGPT structurer call failed: {err}") from err
+        try:
+            parsed = _parse_json_text(_message_text(reply))
+        except ValueError as err:
+            raise HouseEFDError(f"ChatGPT structurer returned non-JSON: {err}") from err
+        return _coerce_structurer_output(parsed)
+
+
 class OllamaStructurer:
-    """Default structurer: a local Ollama model emitting JSON transactions.
+    """Opt-in structurer: a local Ollama model emitting JSON transactions.
 
     Callable as ``structurer(prompt) -> list[dict]``. The model and timeout are
     configurable (constructor args > env vars > built-in defaults) so the
@@ -263,16 +368,13 @@ class OllamaStructurer:
         ollama_url: str | None = None,
         timeout: int | None = None,
     ):
-        self.model = model or os.environ.get("CONGRESS_STRUCTURER_MODEL", DEFAULT_STRUCTURER_MODEL)
+        self.model = model or os.environ.get(
+            "CONGRESS_STRUCTURER_MODEL", DEFAULT_OLLAMA_STRUCTURER_MODEL
+        )
         self._base = (
             ollama_url or os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
         ).rstrip("/")
-        if timeout is not None:
-            self._timeout = timeout
-        else:
-            self._timeout = int(
-                os.environ.get("CONGRESS_STRUCTURER_TIMEOUT", str(DEFAULT_STRUCTURER_TIMEOUT))
-            )
+        self._timeout = _structurer_timeout(timeout, DEFAULT_OLLAMA_STRUCTURER_TIMEOUT)
 
     def __call__(self, prompt: str) -> list[dict]:
         payload = json.dumps(
@@ -301,6 +403,30 @@ class OllamaStructurer:
         except (json.JSONDecodeError, TypeError) as err:
             raise HouseEFDError(f"Ollama structurer returned non-JSON: {err}") from err
         return _coerce_structurer_output(parsed)
+
+
+_STRUCTURERS = {"chatgpt": ChatGPTStructurer, "ollama": OllamaStructurer}
+
+
+def make_structurer(
+    provider: str | None = None,
+    *,
+    model: str | None = None,
+    timeout: int | None = None,
+) -> Structurer:
+    """Build the structurer for ``provider`` (arg > CONGRESS_STRUCTURER_PROVIDER > chatgpt)."""
+    name = (
+        (provider or os.environ.get("CONGRESS_STRUCTURER_PROVIDER") or DEFAULT_STRUCTURER_PROVIDER)
+        .strip()
+        .lower()
+    )
+    try:
+        cls = _STRUCTURERS[name]
+    except KeyError:
+        raise HouseEFDError(
+            f"Unknown House PTR structurer provider {name!r}; use one of {sorted(_STRUCTURERS)}"
+        ) from None
+    return cls(model=model, timeout=timeout)
 
 
 def normalize_transactions(raw_transactions: list[dict], *, filing: dict) -> list[dict]:
@@ -467,7 +593,7 @@ def ingest_house_ptrs(
     start = reference - timedelta(days=days)
     year = year or reference.year
     client = client or HouseEFDClient()
-    structurer = structurer or OllamaStructurer()
+    structurer = structurer or make_structurer()
 
     filings = client.fetch_ptr_filings(year, start_date=start, end_date=reference)
     parsed_rows: list[dict] = []
@@ -547,15 +673,21 @@ def _main(argv=None) -> int:
         "--as-of", default=None, help="window end date (YYYY-MM-DD); defaults to today"
     )
     parser.add_argument(
+        "--provider",
+        choices=sorted(_STRUCTURERS),
+        default=None,
+        help="structurer provider (default: chatgpt or CONGRESS_STRUCTURER_PROVIDER)",
+    )
+    parser.add_argument(
         "--model",
         default=None,
-        help="Ollama structurer model (overrides CONGRESS_STRUCTURER_MODEL)",
+        help="structurer model (overrides CONGRESS_STRUCTURER_MODEL)",
     )
     parser.add_argument(
         "--timeout",
         type=int,
         default=None,
-        help="Ollama structurer timeout in seconds (default: 45 or CONGRESS_STRUCTURER_TIMEOUT)",
+        help="structurer timeout in seconds (default: CONGRESS_STRUCTURER_TIMEOUT, else 120 for chatgpt / 45 for ollama)",
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="fetch and parse but do not write to the store"
@@ -567,12 +699,8 @@ def _main(argv=None) -> int:
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    structurer = (
-        OllamaStructurer(model=args.model, timeout=args.timeout)
-        if (args.model or args.timeout is not None)
-        else None
-    )
     try:
+        structurer = make_structurer(args.provider, model=args.model, timeout=args.timeout)
         summary = ingest_house_ptrs(
             year=args.year,
             days=args.days,
