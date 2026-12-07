@@ -24,6 +24,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 
 EMBED_MODEL = "qwen3-embedding:latest"
 EMBED_DIM = 1024
@@ -96,7 +97,19 @@ class TranscriptStore:
     The connection is opened lazily on first query.
     """
 
-    def __init__(self, ollama_url: str | None = None):
+    def __init__(
+        self,
+        ollama_url: str | None = None,
+        *,
+        query_embedder: Callable[[str], list[float]] | None = None,
+        embedding_column: str = "embedding",
+    ):
+        if (embedding_column, query_embedder is None) not in (
+            ("embedding", True), ("embedding_gemini", False),
+        ):
+            raise ValueError("The transcript query embedder must match the selected vector column")
+        self._embedding_column = embedding_column
+        self._query_embedder = query_embedder
         self._ollama_url: str = ollama_url or os.environ.get(
             "OLLAMA_BASE_URL", "http://localhost:11434"
         )
@@ -114,6 +127,15 @@ class TranscriptStore:
             raise ImportError(
                 "pgvector Python package is required. Run: pip install pgvector"
             ) from err
+
+    def _query_vector(self, query: str) -> list[float]:
+        if self._query_embedder is not None:
+            with self._conn.cursor() as cur:
+                cur.execute("SELECT EXISTS (SELECT FROM transcript_chunks WHERE embedding_gemini IS NULL)")
+                if cur.fetchone()[0]:
+                    raise RuntimeError("Gemini transcript backfill is incomplete")
+            return self._query_embedder(query)
+        return _embed_text(query, self._ollama_url)
 
     def close(self) -> None:
         if self._conn and not self._conn.closed:
@@ -133,21 +155,22 @@ class TranscriptStore:
           - published_at is within the chunk's own relevance_days window
         """
         self._ensure_conn()
-        embedding = _embed_text(query_text, self._ollama_url)
+        embedding = self._query_vector(query_text)
         import numpy as np
 
         cur = self._conn.cursor()
         cur.execute(
-            """
+            f"""
             SELECT
                 video_id, channel_name, video_title, published_at,
                 content_type, chunk_index, chunk_text, ticker_tags,
-                1 - (embedding <=> %s::vector) AS similarity
+                1 - ({self._embedding_column} <=> %s::vector) AS similarity
             FROM transcript_chunks
             WHERE
                 %s = ANY(ticker_tags)
                 AND published_at > NOW() - (relevance_days * INTERVAL '1 day')
-            ORDER BY embedding <=> %s::vector
+                AND {self._embedding_column} IS NOT NULL
+            ORDER BY {self._embedding_column} <=> %s::vector
             LIMIT %s
             """,
             (np.array(embedding), ticker, np.array(embedding), top_k),
@@ -167,19 +190,20 @@ class TranscriptStore:
         mention any specific ticker symbol.
         """
         self._ensure_conn()
-        embedding = _embed_text(query_text, self._ollama_url)
+        embedding = self._query_vector(query_text)
         import numpy as np
 
         cur = self._conn.cursor()
         cur.execute(
-            """
+            f"""
             SELECT
                 video_id, channel_name, video_title, published_at,
                 content_type, chunk_index, chunk_text, ticker_tags,
-                1 - (embedding <=> %s::vector) AS similarity
+                1 - ({self._embedding_column} <=> %s::vector) AS similarity
             FROM transcript_chunks
             WHERE published_at > NOW() - (%s * INTERVAL '1 day')
-            ORDER BY embedding <=> %s::vector
+            AND {self._embedding_column} IS NOT NULL
+            ORDER BY {self._embedding_column} <=> %s::vector
             LIMIT %s
             """,
             (np.array(embedding), window_days, np.array(embedding), top_k),

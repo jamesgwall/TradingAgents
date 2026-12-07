@@ -64,6 +64,7 @@ class TradingAgentsGraph:
         debug=False,
         config: dict[str, Any] = None,
         callbacks: list | None = None,
+        transcript_store_factory=None,
     ):
         """Initialize the trading agents graph and components.
 
@@ -72,6 +73,7 @@ class TradingAgentsGraph:
             debug: Whether to run in debug mode
             config: Configuration dictionary. If None, uses default config
             callbacks: Optional list of callback handlers (e.g., for tracking LLM/tool stats)
+            transcript_store_factory: Optional factory for the transcript retrieval store
         """
         self.debug = debug
         self.config = config or DEFAULT_CONFIG
@@ -111,6 +113,7 @@ class TradingAgentsGraph:
             max_tool_rounds,
             analyst_concurrency_limit=self.config.get("analyst_concurrency_limit", 1),
             reasoning_thinking_llm=self.reasoning_thinking_llm,
+            transcript_store_factory=transcript_store_factory,
         )
 
         self.propagator = Propagator(
